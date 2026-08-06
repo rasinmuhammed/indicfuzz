@@ -1,451 +1,246 @@
 """
-Romanization mapping tables for Indic names.
+Every way people write Indic sounds in the Latin alphabet.
 
-This module maps the chaotic, non-standardized English spellings of
-Indic sounds back to their canonical phoneme labels. This is where
-the real-world messiness gets resolved.
+There is no standard here and there never has been. Mandarin got Pinyin,
+state-sanctioned and enforced. Indic languages got whichever spelling a colonial
+clerk, a passport office, or somebody's grandfather settled on. So this file
+does not implement a scheme. It records what people actually do, and when
+several spellings turn out to be the same sound, they all decode to the same
+phoneme and the distance between them falls to zero.
 
-THE CORE PROBLEM:
-    There's no standard for writing Indian names in English. The same
-    Malayalam sound ഞ (palatal nasal) gets written as:
-        - 'nj'  (linguistic convention)
-        - 'nh'  (Malabar/North Kerala convention)
-        - 'ny'  (academic/ISO convention)
-        - 'gn'  (rare, colonial-era)
+Three rules govern the tables, and each one is here because breaking it caused
+a bug that nothing caught.
 
-    A generic fuzzy matcher sees 'nh' vs 'nj' as a 2-character difference.
-    We see it as: both are romanizations of the SAME sound → distance = 0.
+NO CONSONANT PATTERN MAY SWALLOW THE NEXT VOWEL
 
-HOW THIS WORKS:
-    1. The tokenizer (tokenizer.py) splits "Kunhabdulla" into phonetic
-       chunks: ['k', 'u', 'nh', 'a', 'b', 'd', 'u', 'l', 'l', 'a']
-    2. This module maps each chunk to its phoneme label:
-       'nh' → 'NYA', 'nj' → 'NYA', 'b' → 'BA', etc.
-    3. The encoder (indicphone.py) then looks up the articulatory
-       coordinates for each phoneme label.
+An earlier version mapped "nha" to NYA. Looks harmless. It meant
+"Kunhabdulla" tokenized into eight units while "Kunjabdulla" tokenized into
+nine, so the two sequences were already misaligned before the scorer saw them.
+The library's headline example, broken by its own lookup table. Consonant
+patterns contain consonants, full stop.
 
-IMPORTANT:
-    These mappings are ORDER-SENSITIVE. The tokenizer must try LONGER
-    patterns first: 'sh' before 's', 'ch' before 'c', 'nj' before 'n'.
-    This is handled by the tokenizer, not this module.
+CLUSTERS EXPAND, THEY DO NOT FUSE
+
+"ksh" and "x" both yield (KA, SSA), two real phonemes. The previous design
+invented a single "KSHA" label instead, and then never added it to the phoneme
+table, so every comparison touching it silently fell through to a flat 0.5.
+Lakshmi matched Laxmi by luck, through a different code path.
+
+NO KEY APPEARS TWICE
+
+Python takes the last binding on a duplicate dict key without a word of
+complaint. This file once bound "c" twice, which made it a palatal and broke
+Calicut, and bound "ou" twice, which rebound it from UU to OO and broke
+Moosa/Mousa. Nothing failed. The answers were just wrong. There is now a test
+that parses this file's AST and fails on any repeated literal key.
 """
 
+from __future__ import annotations
 
 # ---------------------------------------------------------------------------
-# Consonant Romanization → Phoneme Label Mapping
+# Consonant patterns
 # ---------------------------------------------------------------------------
-# Each entry maps a romanized spelling (as typed in English) to the
-# canonical phoneme label from unicode_data.PHONEME_TABLE.
+# Each pattern maps to a tuple of phoneme labels. The tokenizer applies these
+# longest-first, so "ksh" is consumed before "ks" before "k".
+
+CONSONANT_MAP: dict[str, tuple[str, ...]] = {
+    # --- Three-character clusters ---
+    "ksh": ("KA", "SSA"),     # Lakshmi
+    "chh": ("CHA",),          # Chhaya
+    "tth": ("TTHA",),
+    "ddh": ("DDHA",),
+    "shh": ("SSA",),
+    "sch": ("SA", "CA"),
+    # --- Two-character digraphs ---
+    "kh": ("KHA",),
+    "gh": ("GHA",),
+    "ng": ("NGA",),
+    "ch": ("CA",),
+    "jh": ("JHA",),
+    "sh": ("SHA",),
+    "th": ("THA",),
+    "dh": ("DHA",),
+    "ph": ("PHA",),
+    "bh": ("BHA",),
+    "zh": ("ZHA",),           # Kozhikode, Tamizh
+    "gn": ("NYA",),
+    "kn": ("NA",),            # silent k, as in anglicized spellings
+    "ks": ("KA", "SSA"),      # Laksmi without the h
+    "cq": ("KA",),
+    "ck": ("KA",),            # Aboobacker
+    "qu": ("KA", "U"),
+    # The palatal nasal ഞ / ञ. No standard romanization exists; all four of
+    # these appear on real documents for the same sound.
+    "nj": ("NYA",),           # Kunjabdulla,  linguistic convention
+    "nh": ("NYA",),           # Kunhabdulla,  Malabar convention
+    "ny": ("NYA",),           # Kunyabdulla,  ISO/academic
+    "gy": ("NYA",),           # rare, from ज्ञ
+    # Nasal assimilation. A nasal takes the place of the stop that follows it,
+    # and Indic scripts write it that way, so "Thankappan" and "Thangappan"
+    # are one name. Decoding "nk" as a dental nasal plus a velar stop would
+    # make them two.
+    "nk": ("NGA", "KA"),
+    "nkh": ("NGA", "KHA"),
+    "nch": ("NYA", "CA"),
+    "mp": ("MA", "PA"),
+    "mb": ("MA", "BA"),
+    # Geminates. Doubling in romanization signals either a true geminate or a
+    # retroflex; both resolve to a single phoneme here, and the retroflex
+    # question costs almost nothing thanks to the coronal overrides.
+    "kk": ("KA",),
+    "gg": ("GA",),
+    "cc": ("CA",),
+    "jj": ("JA",),
+    "tt": ("TTA",),
+    "dd": ("DDA",),
+    "nn": ("NNA",),
+    "pp": ("PA",),
+    "bb": ("BA",),
+    "mm": ("MA",),
+    "ll": ("LLA",),           # Abdulla, ള in Malayalam
+    "rr": ("RRA",),           # റ
+    "ss": ("SA",),
+    "yy": ("YA",),
+    "vv": ("VA",),
+    "zz": ("ZA",),
+    "ff": ("FA",),
+    # --- Single characters ---
+    "k": ("KA",),
+    "g": ("GA",),
+    "c": ("KA",),             # default; tokenizer overrides to CA before e/i/y
+    "j": ("JA",),
+    "t": ("TA",),
+    "d": ("DA",),
+    "n": ("NA",),
+    "p": ("PA",),
+    "b": ("BA",),
+    "m": ("MA",),
+    "y": ("YA",),
+    "r": ("RA",),
+    "l": ("LA",),
+    "v": ("VA",),
+    "w": ("VA",),             # Waseem / Vaseem
+    "s": ("SA",),
+    "h": ("HA",),
+    "f": ("FA",),
+    "z": ("ZA",),
+    "q": ("QA",),
+    "x": ("KA", "SSA"),       # Laxmi
+}
+
+# 'c' is genuinely ambiguous in romanized Indic names: "Calicut" opens with a
+# velar, "Cetan" with a palatal. English orthography resolves it by the
+# following vowel, and that convention carries over.
+C_PALATAL_FOLLOWERS = frozenset("eiy")
+
+
+# ---------------------------------------------------------------------------
+# Vowel patterns
+# ---------------------------------------------------------------------------
+
+VOWEL_MAP: dict[str, tuple[str, ...]] = {
+    # --- Three-character ---
+    "aai": ("AA", "I"),
+    "eea": ("II", "A"),
+    # --- Two-character ---
+    "aa": ("AA",),
+    "ah": ("AA",),            # Shahnaz, where 'h' marks vowel length
+    "ai": ("AI",),
+    "au": ("AU",),
+    "aw": ("AU",),
+    "ay": ("AI",),
+    "ea": ("II",),            # Reena / Rina
+    "ee": ("II",),            # Deepak / Dipak
+    "ei": ("EE",),
+    "ey": ("EE",),
+    "ie": ("II",),
+    "ii": ("II",),
+    "oa": ("OO",),
+    "oe": ("OO",),
+    "oi": ("OO", "I"),
+    "oo": ("UU",),            # Moosa / Musa. English 'oo' is a long u
+    "ou": ("AU",),            # Choudhary / Chaudhary
+    "ow": ("AU",),            # Chowdhury
+    "oy": ("OO", "I"),
+    "ua": ("U", "A"),
+    "ue": ("U", "E"),
+    "ui": ("U", "I"),
+    "uu": ("UU",),
+    # --- Single ---
+    "a": ("A",),
+    "e": ("E",),
+    "i": ("I",),
+    "o": ("O",),
+    "u": ("U",),
+}
+
+
+# ---------------------------------------------------------------------------
+# Honorifics and relational particles
+# ---------------------------------------------------------------------------
+# These carry no identifying information and appear inconsistently across
+# databases, so the name layer removes them before matching. Dropping "bin"
+# is what lets "Mohammed bin Rashid" match "Mohammed Rashid".
+
+# Restricted to tokens that are *only ever* titles. The test for inclusion is
+# whether anyone is named this. If they are, stripping it deletes real
+# identifying content.
 #
-# Multiple romanizations can map to the same phoneme — that's the point.
-# When two different spellings map to the same label, the phonetic distance
-# between them is ZERO.
+# Deliberately excluded, and previously present in error: Kumari, Beevi,
+# Musaliar, Thangal, Sahib, Haji. Each is a title in some records and a name
+# component in others. Fathima Beevi is a person's name, not "Fathima" plus
+# an honorific, and stripping them erased tokens that distinguish records.
+# They are matched as ordinary tokens instead, where the half-weight penalty
+# for an unmatched token already handles their inconsistent presence.
+HONORIFICS: frozenset[str] = frozenset({
+    "mr", "mrs", "ms", "miss", "dr", "prof", "er", "adv",
+    "shri", "sri", "sree", "shree", "smt", "smti",
+    "shrimati", "shrimathi", "late",
+})
 
-CONSONANT_MAP: dict[str, str] = {
-    # ===================================================================
-    # VELAR ROW (throat sounds: k, g, ng)
-    # ===================================================================
-    # Unvoiced, unaspirated: क/ക
-    "k": "KA",
-    "c": "KA",      # 'c' before a/o/u often = k (e.g., "Calicut")
-    "q": "KA",      # Urdu/Arabic origin names in India
-
-    # Unvoiced, aspirated: ख/ഖ
-    "kh": "KHA",
-    "kha": "KHA",
-
-    # Voiced, unaspirated: ग/ഗ
-    "g": "GA",
-
-    # Voiced, aspirated: घ/ഘ
-    "gh": "GHA",
-    "gha": "GHA",
-
-    # Velar nasal: ङ/ങ (the 'ng' in 'sing')
-    "ng": "NGA",
-
-    # ===================================================================
-    # PALATAL ROW (roof of mouth: ch, j, nj)
-    # This row is WHERE YOUR Kunhabdulla/Kunjabdulla CASE LIVES.
-    # ===================================================================
-    # Unvoiced, unaspirated: च/ച
-    "ch": "CA",
-    "c": "CA",      # Context-dependent — tokenizer resolves ambiguity
-
-    # Unvoiced, aspirated: छ/ഛ
-    "chh": "CHA",
-    "chha": "CHA",
-
-    # Voiced, unaspirated: ज/ജ
-    "j": "JA",
-    "z": "JA",      # In Indic names, 'z' is often a 'j' (e.g., "Raza" = "Raja")
-
-    # Voiced, aspirated: झ/ഝ
-    "jh": "JHA",
-    "jha": "JHA",
-
-    # PALATAL NASAL: ञ/ഞ — THE KEY SOUND for your example!
-    # This is ഞ in Malayalam. It has NO standard English spelling.
-    # Different people write it different ways:
-    "nj": "NYA",     # Linguistic standard: "Kunjabdulla"
-    "nh": "NYA",     # North Kerala/Malabar: "Kunhabdulla"
-    "ny": "NYA",     # Academic/ISO: "Kunyabdulla"
-    "gn": "NYA",     # Rare colonial: "Kgnabdulla" (very rare)
-    "nha": "NYA",    # Expanded form
-
-    # ===================================================================
-    # RETROFLEX ROW (curled tongue: ṭ, ḍ, ṇ)
-    # These sounds don't exist in English. In romanization, they often
-    # collapse to plain 't', 'd', 'n' — which is why matching is hard.
-    # ===================================================================
-    # Unvoiced, unaspirated: ट/ട
-    "tt": "TTA",      # Doubled to indicate retroflex in informal writing
-    "t": "TTA",       # Ambiguous — could be dental or retroflex
-
-    # Unvoiced, aspirated: ठ/ഠ
-    "tth": "TTHA",
-
-    # Voiced, unaspirated: ड/ഡ
-    "dd": "DDA",
-    "d": "DDA",       # Ambiguous — handled by context
-
-    # Voiced, aspirated: ढ/ഢ
-    "ddh": "DDHA",
-
-    # Retroflex nasal: ण/ണ
-    "nn": "NNA",      # Doubled N often indicates retroflex
-
-    # ===================================================================
-    # DENTAL ROW (tongue on teeth: t, d, n)
-    # ===================================================================
-    # Unvoiced, unaspirated: त/ത
-    "th": "THA",      # CRITICAL: In Indic, 'th' = aspirated dental, NOT English 'th'!
-    # This is one of the biggest sources of confusion.
-    # "Thakur" — the 'th' is NOT like 'the', it's like 't' with a breath.
-
-    # Unvoiced, aspirated: थ/ഥ
-    # 'th' is already mapped above — in practice, both dental-unaspirated
-    # and dental-aspirated get written as 'th' in romanization.
-
-    # Voiced, unaspirated: द/ദ
-    # 'd' is already mapped to DDA (retroflex) above.
-    # The tokenizer handles dental vs retroflex disambiguation.
-
-    # Voiced, aspirated: ध/ധ
-    "dh": "DHA",
-    "dha": "DHA",
-
-    # Dental nasal: न/ന
-    "n": "NA",        # Plain 'n' defaults to dental
-
-    # ===================================================================
-    # LABIAL ROW (lips: p, b, m)
-    # ===================================================================
-    # Unvoiced, unaspirated: प/പ
-    "p": "PA",
-
-    # Unvoiced, aspirated: फ/ഫ
-    "ph": "PHA",
-    "f": "PHA",       # 'f' in Indic names is usually फ/ഫ (e.g., "Faisal" → "Phaisal")
-
-    # Voiced, unaspirated: ब/ബ
-    "b": "BA",
-
-    # Voiced, aspirated: भ/ഭ
-    "bh": "BHA",
-    "bha": "BHA",
-
-    # Labial nasal: म/മ
-    "m": "MA",
-
-    # ===================================================================
-    # SEMI-VOWELS (approximants)
-    # ===================================================================
-    "y": "YA",        # य/യ
-    "r": "RA",        # र/ര
-    "l": "LA",        # ल/ല
-    "v": "VA",        # व/വ
-    "w": "VA",        # 'w' in Indic names is usually व/വ
-
-    # ===================================================================
-    # SIBILANTS AND H
-    # ===================================================================
-    "sh": "SHA",      # श/ശ — palatal sibilant
-    "s": "SA",        # स/സ — dental sibilant
-    "h": "HA",        # ह/ഹ
-
-    # ===================================================================
-    # COMPOUND CONSONANTS / CLUSTERS
-    # ===================================================================
-    # These are critical for real-world matching.
-    # "Lakshmi" vs "Laxmi": 'ksh' and 'x' both represent क्ष/ക്ഷ
-    "ksh": "KSHA",    # The compound consonant क्ष/ക്ഷ
-    "x": "KSHA",      # English 'x' often = ksh in Indic names
-    "ksh": "KSHA",
-    "ks": "KSHA",     # Sometimes written without 'h'
-    "cch": "CCHA",    # Geminate palatal stop
-    "tr": "TRA",      # Common in names like Chitra/Mitra
-
-    # ===================================================================
-    # MALAYALAM-SPECIFIC
-    # ===================================================================
-    "ll": "LLA",      # ള — retroflex lateral (common in Kerala names)
-    "zh": "LLLA",     # ഴ — the unique Malayalam/Tamil sound (Kozhikode)
-    "rr": "RRA",      # റ — alveolar trill
-}
-
+RELATIONAL_PARTICLES: frozenset[str] = frozenset({
+    "bin", "binte", "bint", "ibn", "ibne",
+    "s/o", "d/o", "w/o", "c/o", "son", "daughter", "wife",
+    "al", "el", "ul",
+})
 
 # ---------------------------------------------------------------------------
-# Vowel Romanization → Vowel Label Mapping
+# Abbreviation expansions
 # ---------------------------------------------------------------------------
-# Multiple romanizations for the same vowel sound.
-# Key insight: "Deepak" vs "Dipak" — the 'ee'/'i' is a long/short
-# vowel difference that should incur minimal penalty.
-
-VOWEL_MAP: dict[str, str] = {
-    # Short A
-    "a": "A",
-    "u": "U",           # Short U
-
-    # Long AA
-    "aa": "AA",
-    "ah": "AA",          # Some people write long-a as 'ah'
-
-    # Short I / Long II
-    "i": "I",
-    "ee": "II",
-    "ii": "II",
-    "ea": "II",          # "Reena" vs "Rina" — 'ea' often = long i
-
-    # Short U / Long UU
-    "oo": "UU",
-    "uu": "UU",
-    "ou": "UU",          # "Moosa" vs "Musa" — 'oo'/'ou' = long u
-
-    # Short E / Long EE
-    "e": "E",
-    "ai": "EE",
-    "ei": "EE",
-
-    # Short O / Long OO
-    "o": "O",
-    "au": "OO",
-    "ow": "OO",          # "Chowdhury" — 'ow' = long o / au
-    "ou": "OO",
-}
-
-
-# ---------------------------------------------------------------------------
-# Romanization Equivalence Clusters
-# ---------------------------------------------------------------------------
-# These group all romanizations that represent the SAME underlying sound.
-# Used for quick lookup: if two tokens map to the same cluster, their
-# phonetic distance is 0.
+# Restricted to documented, unambiguous clerical abbreviations: forms that
+# are never themselves a name. "Mohd" is not the letter M and is not a name,
+# so expanding it is safe.
 #
-# This is the data structure that directly encodes your insight about
-# Kunhabdulla/Kunjabdulla.
+# Deliberately excluded: truncations like "Raj", "Krish" or "Venk". Raj is a
+# complete name in its own right, and expanding it to Rajan asserts an
+# identity between two different people.
 
-PHONETIC_EQUIVALENCE_CLUSTERS: dict[str, list[str]] = {
-    # Palatal nasal — YOUR KEY EXAMPLE
-    "NYA":  ["nj", "nh", "ny", "gn", "nha", "nja"],
-
-    # Aspirated pairs — often written interchangeably
-    "KHA":  ["kh", "kha"],
-    "GHA":  ["gh", "gha"],
-    "CHA":  ["chh", "chha"],
-    "JHA":  ["jh", "jha"],
-    "THA":  ["th", "tha"],
-    "DHA":  ["dh", "dha"],
-    "PHA":  ["ph", "f", "pha"],
-    "BHA":  ["bh", "bha"],
-
-    # Sibilants — 'sh'/'s' confusion is very common
-    "SHA":  ["sh", "shi"],
-    "SA":   ["s", "si"],
-
-    # V/W interchange — universal in Indic names
-    "VA":   ["v", "w"],
-
-    # Malayalam retroflex L
-    "LLA":  ["ll", "l"],
-
-    # The 'zh' sound unique to Malayalam/Tamil
-    "LLLA": ["zh", "zha"],
-
-    # Compound consonant: Lakshmi/Laxmi — CRITICAL for real-world
-    "KSHA": ["ksh", "x", "ks"],
-
-    # J/Z interchange — common in Urdu-origin Indic names
-    "JA":   ["j", "z"],
-}
-
-# Build reverse lookup: romanization → cluster name
-_ROMANIZATION_TO_CLUSTER: dict[str, str] = {}
-for cluster_name, romanizations in PHONETIC_EQUIVALENCE_CLUSTERS.items():
-    for rom in romanizations:
-        _ROMANIZATION_TO_CLUSTER[rom] = cluster_name
-
-
-def are_phonetically_equivalent(rom_a: str, rom_b: str) -> bool:
-    """Check if two romanized tokens represent the same sound.
-
-    This is the fast path: before computing any distance, we check if
-    both romanizations map to the same phonetic cluster.
-
-    Args:
-        rom_a: First romanized token (e.g., 'nh')
-        rom_b: Second romanized token (e.g., 'nj')
-
-    Returns:
-        True if both map to the same underlying Indic sound.
-
-    Examples:
-        >>> are_phonetically_equivalent('nh', 'nj')
-        True   # Both are ഞ (palatal nasal)
-        >>> are_phonetically_equivalent('v', 'w')
-        True   # Both are व/വ
-        >>> are_phonetically_equivalent('k', 'g')
-        False  # Different voicing
-    """
-    cluster_a = _ROMANIZATION_TO_CLUSTER.get(rom_a.lower())
-    cluster_b = _ROMANIZATION_TO_CLUSTER.get(rom_b.lower())
-
-    if cluster_a is None or cluster_b is None:
-        return False
-
-    return cluster_a == cluster_b
-
-
-def romanization_to_phoneme_label(token: str) -> str | None:
-    """Convert a romanized token to its canonical phoneme label.
-
-    Args:
-        token: A romanized consonant token (e.g., 'nj', 'sh', 'k').
-
-    Returns:
-        Phoneme label (e.g., 'NYA', 'SHA', 'KA') or None if not recognized.
-    """
-    return CONSONANT_MAP.get(token.lower())
-
-
-# ---------------------------------------------------------------------------
-# Vowel Length Equivalence Groups
-# ---------------------------------------------------------------------------
-# "Deepak" vs "Dipak": 'ee' and 'i' are long/short versions of the
-# SAME vowel. The person is the same — only the vowel length differs.
-# These groups let us detect when two vowel romanizations are the
-# same vowel at different lengths.
-
-VOWEL_LENGTH_GROUPS: dict[str, list[str]] = {
-    "A_GROUP":  ["a", "aa", "ah"],           # अ/आ — short/long A
-    "I_GROUP":  ["i", "ee", "ii", "ea"],     # इ/ई — short/long I
-    "U_GROUP":  ["u", "oo", "uu", "ou"],     # उ/ऊ — short/long U
-    "E_GROUP":  ["e", "ai", "ei"],           # ए — short/long E
-    "O_GROUP":  ["o", "au", "ow"],           # ओ — short/long O
-}
-
-# Build reverse lookup: vowel romanization → group name
-_VOWEL_TO_GROUP: dict[str, str] = {}
-for group_name, romanizations in VOWEL_LENGTH_GROUPS.items():
-    for rom in romanizations:
-        _VOWEL_TO_GROUP[rom] = group_name
-
-
-def are_vowels_equivalent(vowel_a: str, vowel_b: str) -> bool:
-    """Check if two vowel romanizations represent the same vowel quality.
-
-    They may differ in length (short vs long) but represent the same
-    underlying vowel. This is critical for matching "Deepak"/"Dipak",
-    "Moosa"/"Musa", etc.
-
-    Args:
-        vowel_a: First vowel token (e.g., 'ee')
-        vowel_b: Second vowel token (e.g., 'i')
-
-    Returns:
-        True if both vowels have the same quality (differ only in length).
-
-    Examples:
-        >>> are_vowels_equivalent('ee', 'i')
-        True   # Both are the I vowel (long vs short)
-        >>> are_vowels_equivalent('oo', 'u')
-        True   # Both are the U vowel
-        >>> are_vowels_equivalent('a', 'i')
-        False  # Different vowel quality
-    """
-    group_a = _VOWEL_TO_GROUP.get(vowel_a.lower())
-    group_b = _VOWEL_TO_GROUP.get(vowel_b.lower())
-
-    if group_a is None or group_b is None:
-        return False
-
-    return group_a == group_b
-
-
-# ---------------------------------------------------------------------------
-# Common Indic Name Prefixes/Suffixes
-# ---------------------------------------------------------------------------
-# These are compound name elements common in Kerala and other regions.
-# "Kunhabdulla" = "Kunhi" (diminutive) + "Abdulla"
-# Recognizing these helps us match compound vs split forms.
-
-COMPOUND_PREFIXES: dict[str, list[str]] = {
-    # Kerala Muslim diminutive prefix — all forms of "little/young"
-    "kunju": ["kunhi", "kunji", "kunhu", "kunju", "kunj"],
-
-    # Common Kerala name prefixes
-    "pokkar": ["pokker", "pokkar", "pocker"],
-    "umar": ["ummer", "ummar", "umar", "omar", "omer"],
-    "muhammed": [
-        "mohammed", "mohammad", "muhammed", "muhammad",
-        "mohamad", "mohamed", "mohd", "muhd", "md",
-    ],
-    "abdul": ["abdal", "abd", "abdel"],
-    "abubakar": [
-        "abubaker", "aboobacker", "aboobucker", "abubucker",
-        "abubakkar", "aboobaker", "abubakr",
-    ],
-    "ibrahim": ["ebrahim", "ibraheem", "brahim"],
-    "ismail": ["esmail", "ismayil", "ishmael"],
-    "hussain": ["hossain", "husain", "hussein", "husein"],
-    "rashid": ["rasheed", "rasheed", "rashiid"],
-    "hameed": ["hamid", "haamid", "hameed"],
-    "sulaiman": ["suleiman", "suleyman", "solaman", "solomon"],
-    "haneefa": ["hanifa", "haneef", "hanif"],
-    "ali": ["aly"],
-    "fathima": ["fatima", "fathma", "faathima", "fathimah"],
-}
-
-# Build reverse lookup: variant → canonical form
-CANONICAL_PREFIX: dict[str, str] = {}
-for canonical, variants in COMPOUND_PREFIXES.items():
-    for variant in variants:
-        CANONICAL_PREFIX[variant.lower()] = canonical
-    CANONICAL_PREFIX[canonical.lower()] = canonical
-
-
-# ---------------------------------------------------------------------------
-# Name Abbreviation Dictionary
-# ---------------------------------------------------------------------------
-# Common abbreviations used in Indian databases.
-# "Mohd" → "Mohammed", "Dr." → "Doctor", etc.
-
-NAME_ABBREVIATIONS: dict[str, str] = {
+ABBREVIATIONS: dict[str, str] = {
     "mohd": "mohammed",
     "muhd": "mohammed",
+    "mhd": "mohammed",
     "md": "mohammed",
-    "mr": "",           # Strip — it's a title, not a name
-    "mrs": "",
-    "ms": "",
-    "dr": "",
-    "shri": "",
-    "smt": "",
-    "sri": "",
-    "sree": "",
-    "prof": "",
-    "haji": "",
-    "hajj": "",
-    "moulavi": "",
-    "thangal": "",
 }
 
+
+# ---------------------------------------------------------------------------
+# On curated name-equivalence tables
+# ---------------------------------------------------------------------------
+# An earlier revision of this file carried a NAME_VARIANTS table asserting
+# that Varghese = Varkey = Vareed = Geevarghese, Thomas = Ouseph, John =
+# Ninan, and Krishnan = Kishan = Kannan. Those are wrong. They are distinct
+# names, sometimes borne by different members of the same family, and not
+# spellings of one name, and the same objection applies to most such lists.
+#
+# The failure mode is asymmetric and severe. A missed spelling variant costs
+# recall, which a lower threshold recovers. A false equivalence asserts that
+# two different people are one person, at score 1.0, where no threshold can
+# reach it. Sanctions screening and civil registry deduplication are exactly
+# the settings where that error is unacceptable.
+#
+# So there is no equivalence table. Spellings of one name differ phonetically
+# by very little and the distance model already scores them high; names that
+# merely co-occur in a community do not, and should not. If a deployment
+# genuinely needs domain equivalences, they belong in that deployment's
+# configuration, where someone owns the consequences, rather than compiled into a
+# general-purpose library.

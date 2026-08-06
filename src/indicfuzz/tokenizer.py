@@ -1,26 +1,16 @@
 """
-Phonetic-aware tokenizer for romanized Indic names.
+Turning names into sounds.
 
-This module splits a romanized string into a sequence of phonetic tokens
-(consonant clusters and vowels), rather than individual characters.
+Romanized input and native-script input come out of here as the same thing: a
+flat list of :class:`Token`. That is the entire trick behind cross-script
+matching. "കുഞ്ഞബ്ദുള്ള" and "Kunhabdulla" reduce to an identical phoneme
+sequence, so they score 1.0 without any transliteration step in between.
 
-WHY THIS MATTERS:
-    The string "Kunhabdulla" should NOT be split as:
-        ['K', 'u', 'n', 'h', 'a', 'b', 'd', 'u', 'l', 'l', 'a']
-
-    It should be split as:
-        [('k', C), ('u', V), ('nh', C), ('a', V), ('b', C),
-         ('d', C), ('u', V), ('ll', C), ('a', V)]
-
-    Where C = consonant token, V = vowel token.
-
-    This way, 'nh' is ONE token that maps to the palatal nasal ഞ,
-    and 'll' is ONE token that maps to the retroflex lateral ള.
-
-ALGORITHM:
-    Greedy longest-match from a sorted pattern list.
-    We try the longest patterns first: 'ksh' before 'ks' before 'k'.
-    This prevents mis-splits like 'sh' being consumed before 'ksh'.
+Worth recording how badly the previous version handled this, because the
+failure was invisible. It read Latin only. Malayalam characters fell through to
+an UNKNOWN token, the scorer charged 0.9 for every UNKNOWN pair, and the result
+was that two byte-identical Malayalam strings scored 0.0 against each other.
+An Indic-first library that rated a name as completely unlike itself.
 """
 
 from __future__ import annotations
@@ -28,162 +18,307 @@ from __future__ import annotations
 from enum import Enum, auto
 from typing import NamedTuple
 
-from indicfuzz.romanization_maps import CONSONANT_MAP, VOWEL_MAP
+from indicfuzz.romanization_maps import (
+    CONSONANT_MAP,
+    VOWEL_MAP,
+    C_PALATAL_FOLLOWERS,
+)
+from indicfuzz.unicode_data import (
+    ANUSVARA_OFFSET,
+    CANDRABINDU_OFFSET,
+    MALAYALAM_CHILLU,
+    NUKTA_OFFSET,
+    NUKTA_SHIFTS,
+    SCRIPT_BLOCKS,
+    VIRAMA_OFFSET,
+    VISARGA_OFFSET,
+    ZERO_WIDTH,
+    detect_script,
+    script_for_codepoint,
+    tables_for_script,
+)
 
 
 class TokenType(Enum):
-    """Classification of a phonetic token."""
     CONSONANT = auto()
     VOWEL = auto()
-    UNKNOWN = auto()
 
 
-class PhoneticToken(NamedTuple):
-    """A single phonetic token extracted from a romanized string.
+class Token(NamedTuple):
+    """One phoneme extracted from a name.
 
     Attributes:
-        text: The original romanized text (e.g., 'nh', 'ee', 'k').
-        token_type: Whether this is a consonant, vowel, or unknown.
-        label: Canonical phoneme label (e.g., 'NYA', 'II', 'KA') or None.
-        position: Character offset in the original string.
+        label: Phoneme or vowel label, e.g. ``"NYA"`` or ``"AA"``.
+        token_type: Whether this is a consonant or a vowel.
+        source: The input substring it came from, for debugging.
     """
-    text: str
+
+    label: str
     token_type: TokenType
-    label: str | None
-    position: int
+    source: str
+
+    @property
+    def is_vowel(self) -> bool:
+        return self.token_type is TokenType.VOWEL
 
 
 # ---------------------------------------------------------------------------
-# Build sorted pattern lists for greedy matching
+# Romanized input
 # ---------------------------------------------------------------------------
-# We need longest-first ordering so 'ksh' is tried before 'ks' before 'k',
-# and 'sh' is tried before 's', and 'nh' before 'n'.
+# Patterns are tried longest-first so "ksh" is consumed before "ks" before
+# "k". Ties are broken by putting consonants ahead of vowels, which matters
+# only for patterns appearing in both tables.
 
-def _build_sorted_patterns(
-    mapping: dict[str, str],
-) -> list[tuple[str, str]]:
-    """Build a list of (pattern, label) sorted by pattern length descending.
-
-    This ensures greedy longest-match: 'ksh' before 'k', 'sh' before 's'.
-    """
-    items = list(mapping.items())
-    items.sort(key=lambda x: len(x[0]), reverse=True)
-    return items
-
-
-_CONSONANT_PATTERNS = _build_sorted_patterns(CONSONANT_MAP)
-_VOWEL_PATTERNS = _build_sorted_patterns(VOWEL_MAP)
-
-# Combine all patterns for the main tokenizer, consonants first
-_ALL_PATTERNS: list[tuple[str, str, TokenType]] = []
-for pattern, label in _CONSONANT_PATTERNS:
-    _ALL_PATTERNS.append((pattern, label, TokenType.CONSONANT))
-for pattern, label in _VOWEL_PATTERNS:
-    _ALL_PATTERNS.append((pattern, label, TokenType.VOWEL))
-
-# Sort by length descending for greedy matching
-_ALL_PATTERNS.sort(key=lambda x: len(x[0]), reverse=True)
+def _build_patterns() -> list[tuple[str, tuple[str, ...], TokenType]]:
+    patterns: list[tuple[str, tuple[str, ...], TokenType]] = []
+    for pattern, labels in CONSONANT_MAP.items():
+        patterns.append((pattern, labels, TokenType.CONSONANT))
+    for pattern, labels in VOWEL_MAP.items():
+        patterns.append((pattern, labels, TokenType.VOWEL))
+    patterns.sort(key=lambda item: (-len(item[0]), item[0]))
+    return patterns
 
 
-# ---------------------------------------------------------------------------
-# Main Tokenizer
-# ---------------------------------------------------------------------------
+_PATTERNS = _build_patterns()
 
-def tokenize(text: str) -> list[PhoneticToken]:
-    """Split a romanized string into phonetic tokens.
+# Bucketing by first character turns the scan from "try all ~100 patterns"
+# into "try the handful starting with this letter".
+_PATTERNS_BY_HEAD: dict[str, list[tuple[str, tuple[str, ...], TokenType]]] = {}
+for _pattern, _labels, _type in _PATTERNS:
+    _PATTERNS_BY_HEAD.setdefault(_pattern[0], []).append((_pattern, _labels, _type))
 
-    Uses greedy longest-match to identify multi-character phonetic units
-    like 'ksh', 'nh', 'ch', 'sh', 'ee', 'oo' before falling back to
-    single characters.
+# A label is a vowel if it came from the vowel table; clusters like "qu" mix
+# both, so classification is per-label rather than per-pattern.
+_VOWEL_LABELS = frozenset(
+    label for labels in VOWEL_MAP.values() for label in labels
+)
 
-    Args:
-        text: A romanized string (e.g., 'Kunhabdulla', 'Lakshmi').
 
-    Returns:
-        List of PhoneticToken objects, each representing one sound.
+def _classify(label: str, pattern_type: TokenType) -> TokenType:
+    if label in _VOWEL_LABELS:
+        return TokenType.VOWEL
+    return pattern_type
 
-    Examples:
-        >>> tokens = tokenize('Kunhabdulla')
-        >>> [(t.text, t.token_type.name) for t in tokens]
-        [('k', 'CONSONANT'), ('u', 'VOWEL'), ('nh', 'CONSONANT'),
-         ('a', 'VOWEL'), ('b', 'CONSONANT'), ('d', 'CONSONANT'),
-         ('u', 'VOWEL'), ('ll', 'CONSONANT'), ('a', 'VOWEL')]
-    """
-    tokens: list[PhoneticToken] = []
+
+def tokenize_latin(text: str) -> list[Token]:
+    """Tokenize a romanized string into phonemes."""
+    tokens: list[Token] = []
     lowered = text.lower()
-    i = 0
     length = len(lowered)
+    i = 0
 
     while i < length:
         char = lowered[i]
-
-        # Skip non-alphabetic characters (spaces, dots, hyphens)
         if not char.isalpha():
             i += 1
             continue
 
-        # Try greedy longest-match against all patterns
-        matched = False
-        for pattern, label, token_type in _ALL_PATTERNS:
-            plen = len(pattern)
-            if i + plen <= length and lowered[i:i + plen] == pattern:
-                tokens.append(PhoneticToken(
-                    text=pattern,
-                    token_type=token_type,
-                    label=label,
-                    position=i,
-                ))
-                i += plen
-                matched = True
-                break
+        candidates = _PATTERNS_BY_HEAD.get(char)
+        if candidates is None:
+            i += 1
+            continue
 
-        if not matched:
-            # Unknown character — include it but mark as unknown
-            tokens.append(PhoneticToken(
-                text=char,
-                token_type=TokenType.UNKNOWN,
-                label=None,
-                position=i,
-            ))
+        for pattern, labels, pattern_type in candidates:
+            end = i + len(pattern)
+            if end > length or lowered[i:end] != pattern:
+                continue
+
+            # 'c' is velar by default but palatal before a front vowel, the
+            # same rule English orthography uses: Calicut vs Cetan.
+            if pattern == "c":
+                nxt = lowered[end] if end < length else ""
+                labels = ("CA",) if nxt in C_PALATAL_FOLLOWERS else ("KA",)
+
+            for label in labels:
+                tokens.append(Token(label, _classify(label, pattern_type), pattern))
+            i = end
+            break
+        else:
+            # Unrecognized letter. Skipping rather than emitting a wildcard
+            # keeps an unmappable character from dominating the alignment.
             i += 1
 
     return tokens
 
 
-def tokenize_to_labels(text: str) -> list[str]:
-    """Convenience: tokenize and return just the phoneme labels.
+# ---------------------------------------------------------------------------
+# Native script input
+# ---------------------------------------------------------------------------
 
-    Filters out unknown tokens. Useful for quick comparison.
+def tokenize_indic(text: str, script: str) -> list[Token]:
+    """Tokenize a native-script string into phonemes.
 
-    Args:
-        text: Romanized string.
-
-    Returns:
-        List of phoneme labels (e.g., ['KA', 'U', 'NYA', 'A', ...]).
+    Implements the abugida reading rules: a consonant carries an inherent
+    'a' unless a virama or a dependent vowel sign follows it, matras replace
+    that inherent vowel, and chillu letters carry no vowel at all.
     """
-    return [t.label for t in tokenize(text) if t.label is not None]
+    base = SCRIPT_BLOCKS[script].base
+    tables = tables_for_script(script)
+    tokens: list[Token] = []
+
+    pending_consonant: str | None = None   # awaiting its vowel
+    chars = list(text)
+    i = 0
+
+    def flush(vowel: str | None) -> None:
+        nonlocal pending_consonant
+        if pending_consonant is not None:
+            tokens.append(Token(pending_consonant, TokenType.CONSONANT, ""))
+            pending_consonant = None
+        if vowel is not None:
+            tokens.append(Token(vowel, TokenType.VOWEL, ""))
+
+    while i < len(chars):
+        code = ord(chars[i])
+
+        if code in ZERO_WIDTH:
+            i += 1
+            continue
+
+        if script_for_codepoint(code) != script:
+            # Mixed-script input: flush and skip. The caller handles routing.
+            flush("A" if pending_consonant is not None else None)
+            i += 1
+            continue
+
+        offset = code - base
+
+        # Nukta retargets the consonant we are already holding.
+        if offset == NUKTA_OFFSET:
+            if pending_consonant is not None:
+                pending_consonant = NUKTA_SHIFTS.get(
+                    pending_consonant, pending_consonant
+                )
+            i += 1
+            continue
+
+        # Virama: the held consonant takes no vowel.
+        if offset == VIRAMA_OFFSET:
+            flush(None)
+            i += 1
+            continue
+
+        if offset in (ANUSVARA_OFFSET, CANDRABINDU_OFFSET):
+            flush("A")
+            tokens.append(Token("NA", TokenType.CONSONANT, ""))
+            i += 1
+            continue
+
+        if offset == VISARGA_OFFSET:
+            flush("A")
+            tokens.append(Token("HA", TokenType.CONSONANT, ""))
+            i += 1
+            continue
+
+        if script == "malayalam" and offset in MALAYALAM_CHILLU:
+            flush(None)
+            tokens.append(Token(MALAYALAM_CHILLU[offset], TokenType.CONSONANT, ""))
+            i += 1
+            continue
+
+        if offset in tables.matras:
+            flush(tables.matras[offset])
+            i += 1
+            continue
+
+        if offset in tables.consonants:
+            # A new consonant means the previous one kept its inherent 'a'.
+            flush("A" if pending_consonant is not None else None)
+            pending_consonant = tables.consonants[offset]
+            i += 1
+            continue
+
+        if offset in tables.vowels:
+            flush("A" if pending_consonant is not None else None)
+            tokens.append(Token(tables.vowels[offset], TokenType.VOWEL, ""))
+            i += 1
+            continue
+
+        i += 1
+
+    flush("A" if pending_consonant is not None else None)
+
+    # Word-final inherent 'a' is not pronounced in Hindi, Bengali, Gujarati or
+    # Punjabi (the schwa-deletion rule), and romanizations reflect that:
+    # राम is "Ram", not "Rama". Dropping it aligns native and romanized forms.
+    #
+    # The rule is blocked for monosyllables, since क is read "ka" and not "k".
+    # That is why the guard needs three tokens rather than two: [KA, A] is one
+    # syllable and keeps its vowel, while [RA, AA, MA, A] is two and drops it.
+    if script in _SCHWA_DELETING and len(tokens) >= 3:
+        if tokens[-1].label == "A" and tokens[-1].is_vowel:
+            tokens.pop()
+
+    return tokens
 
 
-def tokenize_consonants_only(text: str) -> list[str]:
-    """Tokenize and return only consonant labels.
+_SCHWA_DELETING = frozenset({"devanagari", "bengali", "gujarati", "gurmukhi", "oriya"})
 
-    Vowels are more variable in spelling than consonants, so for
-    rough matching, comparing consonant skeletons is very effective.
+
+def collapse_geminates(tokens: list[Token]) -> list[Token]:
+    """Collapse doubled consonants to a single phoneme.
+
+    Gemination is phonemic in most Indic languages but almost never survives
+    romanization intact. ഉള്ള is written "ulla", "ula" and "oolla" freely,
+    and Kozhikode/Kozhikkode are the same place. Native script records the
+    doubling faithfully, romanization does not, so collapsing on both sides is
+    what lets the two align. Without it, ഞ്ഞ decodes to two NYA against the
+    single NYA of "nh" and an otherwise perfect cross-script match is lost.
+    """
+    collapsed: list[Token] = []
+    for token in tokens:
+        if (
+            collapsed
+            and not token.is_vowel
+            and collapsed[-1].label == token.label
+        ):
+            continue
+        collapsed.append(token)
+    return collapsed
+
+
+def tokenize(text: str, script: str | None = None) -> list[Token]:
+    """Tokenize a name in any supported script into phonemes.
 
     Args:
-        text: Romanized string.
+        text: A name, romanized or in native script.
+        script: Optional script hint; detected when omitted.
 
     Returns:
-        List of consonant phoneme labels.
+        A flat list of tokens. Scripts are detected per word, so mixed input
+        such as "Rajesh കുമാർ" tokenizes correctly.
 
     Examples:
-        >>> tokenize_consonants_only('Kunhabdulla')
-        ['KA', 'NYA', 'BA', 'DDA', 'LLA']
-        >>> tokenize_consonants_only('Kunjabdulla')
-        ['KA', 'NYA', 'BA', 'DDA', 'LLA']
-        # Identical! The 'nh'/'nj' difference is resolved.
+        >>> [t.label for t in tokenize("Kunhabdulla")]
+        ['KA', 'U', 'NYA', 'A', 'BA', 'DA', 'U', 'LLA', 'A']
+        >>> [t.label for t in tokenize("Laxmi")] == [t.label for t in tokenize("Lakshmi")]
+        True
     """
-    return [
-        t.label for t in tokenize(text)
-        if t.token_type == TokenType.CONSONANT and t.label is not None
-    ]
+    if not text:
+        return []
+
+    if script is None:
+        script = detect_script(text)
+
+    if script is None or script == "latin":
+        # Detection can fail on mixed strings; fall back to per-word routing.
+        tokens: list[Token] = []
+        for word in text.split():
+            word_script = detect_script(word)
+            if word_script and word_script != "latin":
+                tokens.extend(tokenize_indic(word, word_script))
+            else:
+                tokens.extend(tokenize_latin(word))
+        return collapse_geminates(tokens)
+
+    return collapse_geminates(tokenize_indic(text, script))
+
+
+def consonant_skeleton(text: str, script: str | None = None) -> list[str]:
+    """Return only the consonant labels of a name.
+
+    Vowels vary far more than consonants across romanizations, so the
+    consonant skeleton is the more stable signal and is what the blocking
+    key is built from.
+    """
+    return [t.label for t in tokenize(text, script) if not t.is_vowel]

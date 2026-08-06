@@ -8,3 +8,6 @@ build/
 .coverage
 htmlcov/
 .DS_Store
+
+# Private planning documents
+*.pdf

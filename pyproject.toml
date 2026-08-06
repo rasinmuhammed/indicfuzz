@@ -4,42 +4,70 @@ build-backend = "hatchling.build"
 
 [project]
 name = "indicfuzz"
-version = "0.1.0"
-description = "Indic-first fuzzy name matching library using articulatory phonetic distance"
+version = "0.2.0"
+description = "Fuzzy name matching for Indic names, using phonetic rather than character distance"
 readme = "README.md"
-license = {text = "MIT"}
+license = { text = "MIT" }
 requires-python = ">=3.9"
-authors = [
-    {name = "Muhammed Rasin"},
+authors = [{ name = "Muhammed Rasin" }]
+keywords = [
+    "fuzzy-matching",
+    "name-matching",
+    "entity-resolution",
+    "record-linkage",
+    "indic",
+    "transliteration",
+    "phonetic",
+    "malayalam",
+    "devanagari",
+    "nlp",
 ]
-keywords = ["fuzzy-matching", "indic", "names", "phonetic", "transliteration", "NLP"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
     "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Text Processing :: Linguistic",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Typing :: Typed",
 ]
-dependencies = [
-    "rapidfuzz>=3.0.0",
-]
+
+# No runtime dependencies: the matcher is pure Python by design, so it drops
+# into constrained environments without a build toolchain. rapidfuzz was
+# previously declared and never imported; it is now a benchmark-only extra.
+dependencies = []
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=7.0",
-    "pytest-cov",
-]
+dev = ["pytest>=7.0", "pytest-cov", "mypy>=1.0", "ruff>=0.5"]
+benchmark = ["rapidfuzz>=3.0.0", "jellyfish>=1.0"]
 
 [project.urls]
-Homepage = "https://github.com/muhammedrasin/indicfuzz"
-Repository = "https://github.com/muhammedrasin/indicfuzz"
+Homepage = "https://github.com/rasinmuhammed/indicfuzz"
+Repository = "https://github.com/rasinmuhammed/indicfuzz"
+Issues = "https://github.com/rasinmuhammed/indicfuzz/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/indicfuzz"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "src/indicfuzz"]
+addopts = "-q --doctest-modules"
+
+[tool.mypy]
+python_version = "3.9"
+strict = true
+files = ["src/indicfuzz"]
+
+[tool.ruff]
+line-length = 90
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e ".[dev,benchmark]"
+      - run: pytest --cov=indicfuzz --cov-report=term-missing
+
+      # The benchmark runs in CI as a regression gate. Matching quality is the
+      # product here, so a change that silently degrades it should fail the
+      # build the same way a broken test would.
+      - name: Matching quality regression gate
+        run: python benchmarks/check_regression.py
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: ruff check src tests benchmarks
+      - run: mypy
